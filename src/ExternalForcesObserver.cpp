@@ -46,20 +46,11 @@ void ExternalForcesObserver::configure(const mc_control::MCController & ctl,
   tau_ext_hat_ = Eigen::VectorXd::Zero(nDof_);
   tau_momentum_observer_ = Eigen::VectorXd::Zero(nDof_);
   tau_ext_ft_sensor_ = Eigen::VectorXd::Zero(nDof_);
+  tau_ext_out_ = Eigen::VectorXd::Zero(nDof_);
+  tau_ext_filt_ = Eigen::VectorXd::Zero(nDof_);
+  floatingBase_ = robot.mb().nrJoints() > 0 && robot.mb().joint(0).type() == rbd::Joint::Free;
   integralTerm_ = Eigen::VectorXd::Zero(nDof_);
-  tau_contact_ = Eigen::VectorXd::Zero(nDof_);
   resetObserver_ = true;
-  if(ctl.dynamicsConstraint->backend() != mc_solver::QPSolver::Backend::TVM)
-  {
-    mc_rtc::log::warning(
-    "[ExternalForcesObserver] Contact-constraint torque compensation is only available with the TVM backend. " 
-    "The current backend will ignore torques induced by contact constraints, "
-    "which can lead to large errors in external force estimation when contacts are active.");
-  }
-  else
-  {
-    tau_contact_ = ctl.dynamicsConstraint->dynamicFunction().contactTorque();
-  }
 
   auto & realRobot = ctl.realRobot(robot_);
   const auto & forceSensors = realRobot.forceSensors();
@@ -86,6 +77,7 @@ bool ExternalForcesObserver::run(const mc_control::MCController & ctl)
   {
     resetMomentumObserver(ctl);
     resetObserver_ = false;
+    outputFilterInit_ = false;
   }
 
   auto & robot = ctl.robots().robot(robot_);
@@ -109,13 +101,32 @@ bool ExternalForcesObserver::run(const mc_control::MCController & ctl)
     tau_ext_hat_.setZero();
   }
 
+  shapeOutput(ctl.timeStep);
+
   return true;
+}
+
+void ExternalForcesObserver::shapeOutput(double dt)
+{
+  // tau_out = k * LPF(tau_ext_hat) on the actuated DoFs (and on the floating-base rows only if requested).
+  // With the defaults (k = 1, cut-off <= 0) tau_out == tau_ext_hat exactly.
+  if(!outputFilterInit_ || outputCutoffHz_ <= 0.0)
+  {
+    tau_ext_filt_ = tau_ext_hat_;
+    outputFilterInit_ = true;
+  }
+  else
+  {
+    const double alpha = 1.0 - std::exp(-2.0 * M_PI * outputCutoffHz_ * dt);
+    tau_ext_filt_ += alpha * (tau_ext_hat_ - tau_ext_filt_);
+  }
+  const Eigen::Index start = (!shapeFloatingBase_ && floatingBase_) ? 6 : 0;
+  tau_ext_out_ = tau_ext_hat_;
+  tau_ext_out_.tail(nDof_ - start) = outputGain_ * tau_ext_filt_.tail(nDof_ - start);
 }
 
 void ExternalForcesObserver::update(mc_control::MCController & ctl)
 {
-
-  tau_contact_ = ctl.dynamicsConstraint->dynamicFunction().contactTorque();
   if(activeHasChanged_ != isActive_)
   {
     activeHasChanged_ = isActive_;
@@ -129,8 +140,8 @@ void ExternalForcesObserver::update(mc_control::MCController & ctl)
 
   if(isActive_)
   {
-    ctl.robots().robot(updateRobot_).setExternalTorques(tau_ext_hat_);
-    ctl.realRobot(updateRobot_).setExternalTorques(tau_ext_hat_);
+    ctl.robots().robot(updateRobot_).setExternalTorques(tau_ext_out_);
+    ctl.realRobot(updateRobot_).setExternalTorques(tau_ext_out_);
   }
 }
 
@@ -309,6 +320,9 @@ void ExternalForcesObserver::loadConfig(const mc_rtc::Configuration & config)
   estimation_method_ = toEstimationMethod(config("estimation_method", std::string("MomentumObserver")));
   useFTSensorMeasurements_ = config("use_forces_from_ft_sensors", true);
   isActive_ = config("is_active", true);
+  outputGain_ = config("output_gain", 1.0);
+  outputCutoffHz_ = config("output_cutoff_hz", 0.0);
+  shapeFloatingBase_ = config("output_shape_floating_base", false);
 }
 
 void ExternalForcesObserver::addToGUI(const mc_control::MCController & ctl,
@@ -362,13 +376,20 @@ void ExternalForcesObserver::addToGUI(const mc_control::MCController & ctl,
         resetObserver_ = true;
         tau_mes_src_ = toTorqueSource(v);
       }),
+      mc_rtc::gui::NumberInput("Output gain k (fed-back torque)", [this]() { return outputGain_; },
+                               [this](double k) { outputGain_ = k; }),
+      mc_rtc::gui::NumberInput("Output low-pass cut-off [Hz] (0 = off)", [this]() { return outputCutoffHz_; },
+                               [this](double fc) {
+                                 if((fc > 0.0) != (outputCutoffHz_ > 0.0)) { outputFilterInit_ = false; }
+                                 outputCutoffHz_ = fc;
+                               }),
+      mc_rtc::gui::Checkbox("Shape floating-base rows too", shapeFloatingBase_),
       mc_rtc::gui::ArrayLabel("Torque Ext Estimated", dofNames_, [this]() { return tau_ext_hat_; }),
+      mc_rtc::gui::ArrayLabel("Torque Ext fed back (shaped)", dofNames_, [this]() { return tau_ext_out_; }),
       mc_rtc::gui::ArrayLabel("Torque Ext from Momentum Observer", dofNames_,
                               [this]() { return tau_momentum_observer_; }),
       mc_rtc::gui::ArrayLabel("Torque Ext from Force Sensors", dofNames_,
-                              [this]() { return tau_ext_ft_sensor_; }),
-      mc_rtc::gui::ArrayLabel("Torque Contact Compensation", dofNames_,
-                              [this]() { return tau_contact_; })
+                              [this]() { return tau_ext_ft_sensor_; })
       );
 }
 
@@ -379,6 +400,9 @@ void ExternalForcesObserver::addToLogger(const mc_control::MCController & /* ctl
   logger.addLogEntry(category + "_gain", this, [this]() { return residualGain_; });
   logger.addLogEntry(category + "_isActive", this, [this]() { return isActive_; });
   logger.addLogEntry(category + "_useFTSensorMeasurements", this, [this]() { return useFTSensorMeasurements_; });
+  logger.addLogEntry(category + "_outputGain", this, [this]() { return outputGain_; });
+  logger.addLogEntry(category + "_outputCutoffHz", this, [this]() { return outputCutoffHz_; });
+  logger.addLogEntry(category + "_outputShapeFloatingBase", this, [this]() { return shapeFloatingBase_; });
 
   for(size_t i = 0; i < dofNames_.size(); ++i)
   {
@@ -386,7 +410,7 @@ void ExternalForcesObserver::addToLogger(const mc_control::MCController & /* ctl
     logger.addLogEntry(category + "_tauMomentumObserver_" + dofNames_[i], this, [this, i]() { return tau_momentum_observer_(i); });
     logger.addLogEntry(category + "_integralTerm_" + dofNames_[i], this, [this, i]() { return integralTerm_(i); });
     logger.addLogEntry(category + "_tauExtFtSensor_" + dofNames_[i], this, [this, i]() { return tau_ext_ft_sensor_(i); });
-    logger.addLogEntry(category + "_tauContact_" + dofNames_[i], this, [this, i]() { return tau_contact_(i); });
+    logger.addLogEntry(category + "_tauExtOut_" + dofNames_[i], this, [this, i]() { return tau_ext_out_(i); });
   }
 }
 
@@ -404,6 +428,13 @@ void ExternalForcesObserver::addDatastoreCall( mc_control::MCController & ctl)
     residualGain_ = gain;
   });
   ctl.datastore().make_call("EF_Estimator::getGain", [this]() { return residualGain_; });
+  ctl.datastore().make_call("EF_Estimator::setOutputGain", [this](double k) { outputGain_ = k; });
+  ctl.datastore().make_call("EF_Estimator::getOutputGain", [this]() { return outputGain_; });
+  ctl.datastore().make_call("EF_Estimator::setOutputCutoff", [this](double fc) {
+    if((fc > 0.0) != (outputCutoffHz_ > 0.0)) { outputFilterInit_ = false; }
+    outputCutoffHz_ = fc;
+  });
+  ctl.datastore().make_call("EF_Estimator::getOutputCutoff", [this]() { return outputCutoffHz_; });
   ctl.datastore().make_call("EF_Estimator::isUsingFTSensorMeasurements",
                                    [this]() { return useFTSensorMeasurements_; });
   ctl.datastore().make_call("EF_Estimator::toggleFTSensorMeasurements",

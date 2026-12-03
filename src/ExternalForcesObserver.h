@@ -90,6 +90,9 @@ namespace mc_external_forces_observer
  * | `torque_source_type`                  | string | One of the TorqueSourceType names                                  |
  * | `estimation_method`                   | string | One of the EstimationMethod names                                  |
  * | `use_forces_from_ft_sensors`          | bool   | Whether to fuse force sensor measurements into the observer        |
+ * | `output_gain`                         | double | Scale k of the torque fed back to the QP (default 1 = unchanged)   |
+ * | `output_cutoff_hz`                    | double | 1st-order low-pass on the fed-back torque, 0 = off (default)       |
+ * | `output_shape_floating_base`          | bool   | Also scale/filter the 6 floating-base rows (default false)         |
  *
  * ## Datastore interface
  * | Key                                                  | Type   | Description                                                      |
@@ -100,6 +103,8 @@ namespace mc_external_forces_observer
  * | `EF_Estimator::getGain`                              | double | Get current gain value                                           |
  * | `EF_Estimator::isUsingFTSensorMeasurements`          | bool   | Whether force sensor measurements are fused into the observer    |
  * | `EF_Estimator::toggleFTSensorMeasurements`           | void   | Toggle fusion of force sensor measurements into the observer     |
+ * | `EF_Estimator::setOutputGain` / `getOutputGain`      | double | Scale k of the fed-back torque                                   |
+ * | `EF_Estimator::setOutputCutoff` / `getOutputCutoff`  | double | Low-pass cut-off [Hz] of the fed-back torque (0 = off)           |
  */
 struct ExternalForcesObserver : public mc_observers::Observer
 {
@@ -200,16 +205,25 @@ private:
 
   // ── Torque signals ──────────────────────────────────────────────────────────
 
-  /// Final external torque estimate sent to the controller.
+  /// Final external torque estimate (before output shaping).
   Eigen::VectorXd tau_ext_hat_;
+
+  // ── Output shaping (applied between the estimate and the torque fed to the QP) ──
+  /// tau_out = k * LPF(tau_ext_hat) on the shaped DoFs, tau_ext_hat elsewhere. Defaults keep the old behaviour.
+  Eigen::VectorXd tau_ext_out_;
+  Eigen::VectorXd tau_ext_filt_;     ///< low-pass filter state (unscaled)
+  bool floatingBase_ = false;        ///< robot has a free-flyer root (first 6 DoFs)
+  double outputGain_ = 1.0;          ///< k
+  double outputCutoffHz_ = 0.0;      ///< low-pass cut-off [Hz], <= 0 disables the filter
+  bool shapeFloatingBase_ = false;   ///< if false, the 6 floating-base rows are passed through unchanged
+  bool outputFilterInit_ = false;
+  void shapeOutput(double dt);
 
   /// Momentum observer residual r = K·(M·qdot - integral + p0).
   Eigen::VectorXd tau_momentum_observer_;
 
   /// Force-sensor torque projection: Σ J_s^T · R^T · F_s.
   Eigen::VectorXd tau_ext_ft_sensor_;
-
-  Eigen::VectorXd tau_contact_;
   
   bool observerInitialized_ = false; ///< Whether the momentum observer has been initialised with a valid p0.
 
